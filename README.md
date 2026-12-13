@@ -14,6 +14,35 @@ harness/agent  ──OpenAI 协议──>  本地 API(8317)  ──CDP──>  C
 - Gemini 作为主脑决策,本地模型/harness 只提供接口与工具(呼应最初的架构目标)
 - 网页端没有原生 function calling,通过 JSON schema 提示词 + 解析层模拟
 
+## 界面截图
+
+以下都是接入真实 harness 后的实测画面,不是示意图。
+
+**dsh** —— 在 `/model` 里选 `Gemini (Web 代理)` 即生效,状态栏的 `上下文注入 · model-selection` 会显示从本地模型切到 `gemini-web/gemini-web`:
+
+<img src="docs/screenshots/dsh-model-switch.png" alt="dsh 里切换到 Gemini (Web 代理)">
+
+**dsh 里问它"能调用哪些工具"**,它按当前注入的清单如实复述(44 个,含 research 套件)。这份清单是 dsh 每轮塞进提示词的,不是模型编的:
+
+<p align="center">
+  <img src="docs/screenshots/dsh-tool-list.png" width="66%" alt="dsh 里读取到的工具清单">
+</p>
+
+**qoder** —— 添加自定义模型只要四个字段:供应商 `OpenAI Compatible`、API 类型 `Chat Completions API`、Base URL `http://127.0.0.1:8317/v1`、Model ID 填 `gemini-web`(或 `gemini-guest`)。API Key 随意填,服务端不校验。
+
+<p align="center">
+  <img src="docs/screenshots/qoder-add-model.png" width="44%" alt="qoder 添加模型配置">
+  <img src="docs/screenshots/qoder-chat.png" width="52%" alt="qoder 里与 Gemini 对话">
+</p>
+
+**qoder 的工具清单**是它自己那一套(`Read`/`Write`/`Edit`/`WebSearch`/`ImageGen`/MCP 扩展……),和 dsh 完全不同 —— 正好说明代理只做协议桥接,工具清单由宿主注入、模型照单转述:
+
+<p align="center">
+  <img src="docs/screenshots/qoder-tool-list.png" width="86%" alt="qoder 里读取到的工具清单">
+</p>
+
+> 同一个模型名喂给两个 harness,拿到的工具清单各自不同,说明"工具调用"来自宿主而不是模型本身。
+
 ## 前置条件
 
 - Node.js 18+
@@ -183,6 +212,7 @@ gemini-api/
 │   ├── engine.js      # CDP 引擎(已实测选择器)
 │   ├── prompt.js      # messages 转换 + 工具调用解析
 │   └── quota.js       # 额度统计与持久化
+├── docs/screenshots/   # README 用的接入实拍图
 ├── data/              # 每日用量记录(运行时生成)
 └── README.md
 ```
