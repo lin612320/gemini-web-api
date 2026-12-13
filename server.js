@@ -25,7 +25,29 @@ const IMG_CFG = {
   ...(CONFIG.images || {}),
 };
 
-const engine = new GeminiEngine();
+// ── 通道(engine lane)────────────────────────────────────────────
+// 主通道接管已登录的 Chrome(9222),游客通道接管一份从未登录过的独立 Chrome(9223)。
+// 两条通道各自持有浏览器实例与串行队列,通过 /v1/models 暴露成不同 model id,
+// 由调用方自己选 —— 想降低主号被风控的概率,就切到游客档。
+const GUEST_CFG = { enabled: true, cdp: 'http://127.0.0.1:9223', ...(CONFIG.guest || {}) };
+
+const engines = {
+  'gemini-web': new GeminiEngine({ label: '已登录主通道' }),
+};
+if (GUEST_CFG.enabled) {
+  engines['gemini-guest'] = new GeminiEngine({ cdpUrl: GUEST_CFG.cdp, label: '匿名游客通道' });
+}
+// gemini-web-pro 是老别名,历史上就和 gemini-web 同源,保持向后兼容
+const MODEL_ALIASES = { 'gemini-web-pro': 'gemini-web' };
+
+function laneFor(model) {
+  const id = MODEL_ALIASES[model] || model;
+  return engines[id] ? id : 'gemini-web';
+}
+function engineFor(model) {
+  return engines[laneFor(model)];
+}
+
 const quota = new Quota();
 
 function json(res, code, obj) {
@@ -176,6 +198,8 @@ async function handleChat(body, res) {
     : null;
 
   let result;
+  const lane = laneFor(model);
+  const engine = engineFor(model);
   try {
     result = await engine.ask(prompt, sessionId, ENGINE_TIMEOUT, onDelta, imageFiles);
   } catch (e) {
@@ -188,7 +212,7 @@ async function handleChat(body, res) {
     if (stream) {
       // 这些情况直接降级成一条正常的助手文本。
       // 抛错会让部分 harness(如 WorkBuddy)保持"正在响应"状态不结束,用户只看到转圈。
-      const soft = e.code === 'TIMEOUT' || e.code === 'NEED_LOGIN' || e.code === 'UPLOAD_STUCK';
+      const soft = e.code === 'TIMEOUT' || e.code === 'NEED_LOGIN' || e.code === 'UPLOAD_STUCK' || e.code === 'CDP_DOWN';
       if (soft) {
         const fallback = e.code === 'TIMEOUT'
           ? '（Gemini 网页端本次响应超时。网页端单轮通常需要 10-40 秒，'
@@ -219,9 +243,15 @@ async function handleChat(body, res) {
       } catch (_) {}
       return;
     }
-    // 非流式:登录/上传类问题返回 400,让调用方一眼看出是配置问题而不是服务故障
-    const code = (e.code === 'NEED_LOGIN' || e.code === 'UPLOAD_STUCK') ? 400 : 502;
-    return json(res, code, { error: { message: e.message, type: e.code === 'NEED_LOGIN' ? 'need_login' : 'upstream_error' } });
+    // 非流式:登录/上传/通道未启动 属于配置问题,返回 400 更贴近调用方的心智
+    const code = (e.code === 'NEED_LOGIN' || e.code === 'UPLOAD_STUCK' || e.code === 'CDP_DOWN') ? 400 : 502;
+    return json(res, code, {
+      error: {
+        message: e.message,
+        type: e.code === 'NEED_LOGIN' ? 'need_login' : (e.code === 'CDP_DOWN' ? 'lane_down' : 'upstream_error'),
+        lane,
+      },
+    });
   }
   if (heartbeat) clearInterval(heartbeat);
   try {
@@ -329,9 +359,16 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
-  // 健康检查
+  // 健康检查:逐条通道报告状态(含是否已登录),方便判断游客档到底是不是匿名
   if (req.method === 'GET' && url.pathname === '/health') {
-    return json(res, 200, { status: 'ok', engine: await engine.status() });
+    const lanes = {};
+    for (const [id, eng] of Object.entries(engines)) lanes[id] = await eng.status();
+    return json(res, 200, {
+      status: 'ok',
+      engine: lanes['gemini-web'],   // 兼容旧字段
+      lanes,
+      models: Object.keys(engines),
+    });
   }
 
   // 探测端点:WorkBuddy 会把模型 origin 当本地 host 探测(自定义 RPC 信封)
@@ -365,7 +402,7 @@ const server = http.createServer(async (req, res) => {
           name: 'gemini-web',
           version: '1.0.0',
           capabilities: { chat: true, streaming: true, toolCall: true, images: false },
-          models: [{ id: 'gemini-web', name: 'Gemini (Web 代理)' }],
+          models: Object.keys(engines).map((id) => ({ id, name: 'Gemini (' + (engines[id].label || id) + ')' })),
         },
       },
     });
@@ -395,13 +432,17 @@ const server = http.createServer(async (req, res) => {
   }
 
   // 模型列表(OpenAI 兼容)
+  // 每个 model id 对应一条独立通道:gemini-web = 已登录主号,gemini-guest = 匿名游客。
   if (req.method === 'GET' && url.pathname === '/v1/models') {
+    const now = Math.floor(Date.now() / 1000);
     return json(res, 200, {
       object: 'list',
-      data: [
-        { id: 'gemini-web', object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'google-web' },
-        { id: 'gemini-web-pro', object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'google-web' },
-      ],
+      data: Object.keys(engines).map((id) => ({
+        id, object: 'model', created: now, owned_by: 'google-web',
+        description: engines[id].label || undefined,
+      })).concat([
+        { id: 'gemini-web-pro', object: 'model', created: now, owned_by: 'google-web', description: 'gemini-web 的别名(同源)' },
+      ]),
     });
   }
 
@@ -432,7 +473,7 @@ code{background:#f5f5f5;padding:2px 6px;border-radius:4px;font-size:13px}</style
 <div class="card"><h2 style="font-size:16px;margin-top:0">接入方式</h2>
 <p>将 harness 的 base_url 设为 <code>http://127.0.0.1:${PORT}/v1</code></p>
 <p>api key 任意填写(如 <code>sk-gemini-web</code>)</p>
-<p>模型名填 <code>gemini-web</code></p></div>
+<p>模型名: <code>gemini-web</code>(已登录主号) 或 <code>gemini-guest</code>(匿名游客,不绑账号)</p></div>
 <p><a href="/health">/health</a> · <a href="/quota">/quota</a> · <a href="/quota/history">历史</a></p>
 </body></html>`);
   }
@@ -444,5 +485,8 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`Gemini Web API 已启动: http://127.0.0.1:${PORT}`);
   console.log(`健康检查: http://127.0.0.1:${PORT}/health`);
   console.log(`额度查询: http://127.0.0.1:${PORT}/quota`);
-  engine.status().then((s) => console.log('Chrome 状态:', JSON.stringify(s)));
+  console.log(`通道: ${Object.keys(engines).join(', ')}`);
+  for (const [id, eng] of Object.entries(engines)) {
+    eng.status().then((s) => console.log(`  [${id}] ` + JSON.stringify(s)));
+  }
 });

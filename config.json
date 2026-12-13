@@ -9,6 +9,11 @@
     "totalMax": 11000
   },
   "engineTimeoutMs": 90000,
+  "guest": {
+    "enabled": true,
+    "cdp": "http://127.0.0.1:9223",
+    "comment": "游客通道:接一份从未登录过的独立 Chrome profile,以匿名身份访问 Gemini 网页。用于分担请求、降低主账号被风控的概率。限制:匿名状态不能上传附件,所以图片输入不可用;出图/多轮等能力也可能被 Google 限制。"
+  },
   "images": {
     "enabled": true,
     "uploadDir": "data/uploads",
