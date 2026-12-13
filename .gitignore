@@ -1,0 +1,13 @@
+node_modules/
+npm-debug.log*
+
+data/
+*.log
+
+probe_*.png
+test-red.png
+sim*_out.txt
+sim_result.txt
+
+.DS_Store
+Thumbs.db

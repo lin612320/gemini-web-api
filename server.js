@@ -1,0 +1,448 @@
+// Gemini Web API - OpenAI 兼容代理服务
+// 让本地 harness/agent 通过标准 /v1/chat/completions 端点调用网页版 Gemini
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { GeminiEngine } = require('./lib/engine');
+const { messagesToPrompt, parseResponse } = require('./lib/prompt');
+const { Quota } = require('./lib/quota');
+const { collectImageParts, materializeImages, saveGeneratedImages, ensureDir } = require('./lib/images');
+
+const PORT = process.env.PORT || 8317;
+
+// 读取配置(提示词预算、引擎超时、额度上限)
+let CONFIG = {};
+try { CONFIG = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')); } catch (_) {}
+const PROMPT_BUDGET = CONFIG.promptBudget || {};
+const ENGINE_TIMEOUT = CONFIG.engineTimeoutMs || 90000;
+const JSON_PROMPT_LIMIT = PROMPT_BUDGET.totalMax || 11000;
+const IMG_CFG = {
+  enabled: true,
+  uploadDir: 'data/uploads',
+  outputDir: 'data/output',
+  maxImages: 4,
+  maxBytes: 10 * 1024 * 1024,
+  ...(CONFIG.images || {}),
+};
+
+const engine = new GeminiEngine();
+const quota = new Quota();
+
+function json(res, code, obj) {
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  });
+  res.end(JSON.stringify(obj));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => { data += c; });
+    req.on('end', () => {
+      try { resolve(JSON.parse(data || '{}')); }
+      catch (e) { reject(new Error('JSON 解析失败: ' + e.message)); }
+    });
+  });
+}
+
+function chatId() {
+  return 'chatcmpl-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+// 处理 chat completion
+async function handleChat(body, res) {
+  const { messages, tools, stream, model } = body;
+
+  // 调试:记录真实请求摘要
+  try {
+    const sysLen = (messages || []).filter(m => m.role === 'system')
+      .map(m => typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content).length)
+      .reduce((a, b) => a + b, 0);
+    const dbg = {
+      time: new Date().toISOString(),
+      model,
+      stream: !!stream,
+      msgCount: (messages || []).length,
+      toolCount: (tools || []).length,
+      systemChars: sysLen,
+      roles: (messages || []).map(m => m.role),
+      toolNames: (tools || []).map(t => t.function && t.function.name).slice(0, 50),
+      bodyKeys: Object.keys(body),
+      contentTypes: (messages || []).map(m => typeof m.content),
+    };
+    console.log('[REQ]', JSON.stringify(dbg));
+    require('fs').appendFileSync(require('path').join(__dirname, 'data', 'requests.log'),
+      JSON.stringify(dbg) + '\n');
+  } catch (_) {}
+
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return json(res, 400, { error: { message: 'messages 不能为空', type: 'invalid_request' } });
+  }
+
+  if (quota.exceeded()) {
+    return json(res, 429, {
+      error: { message: '今日请求额度已用尽(本地计数)。可在 config.json 调整 dailyLimit。', type: 'quota_exceeded' },
+    });
+  }
+
+  // 会话 ID:支持客户端传 user 或 conversation_id,否则用默认
+  const sessionId = body.user || body.conversation_id || 'default';
+  const prompt = messagesToPrompt(messages, tools, PROMPT_BUDGET);
+  const t0 = Date.now();
+
+  // 输入图片:落盘后上传到网页端
+  let imageFiles = [];
+  if (IMG_CFG.enabled) {
+    try {
+      const parts = collectImageParts(messages).slice(0, IMG_CFG.maxImages);
+      if (parts.length) {
+        imageFiles = await materializeImages(parts, path.join(__dirname, IMG_CFG.uploadDir), IMG_CFG.maxBytes);
+      }
+    } catch (_) { imageFiles = []; }
+  }
+
+  // 提前记录压缩结果,便于定位"卡住"是提示词过长还是页面问题
+  console.log(`[PROMPT] ${prompt.length} 字符 (预算 ${JSON_PROMPT_LIMIT}) 图片 ${imageFiles.length} 张`);
+  try {
+    fs.appendFileSync(path.join(__dirname, 'data', 'requests.log'),
+      JSON.stringify({ time: new Date().toISOString(), promptLen: prompt.length, phase: 'built' }) + '\n');
+  } catch (_) {}
+
+  // 流式:必须立即返回响应头并保持心跳
+  // 否则 Gemini 一轮要几十秒~上百秒,客户端会因等不到首字节而超时/中止
+  let heartbeat = null;
+  if (stream) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.write(': connected\n\n');
+    heartbeat = setInterval(() => {
+      try { res.write(': ping\n\n'); } catch (_) {}
+    }, 5000);
+  }
+
+  // 响应对象与发送器需提前准备:流式时要把网页端增量实时转发出去
+  const base = {
+    id: chatId(),
+    object: stream ? 'chat.completion.chunk' : 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model: model || 'gemini-web',
+  };
+  const send = (obj) => { try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch (_) {} };
+  let streamedAny = false;
+  let firstDelta = true;
+  let streamedText = '';
+
+  // 流式时代理必须先"看一眼开头"再决定要不要往外推。
+  // 原因:网页端模型有时直接吐 {"name":...,"arguments":...} 这种工具调用 JSON。
+  // 如果边生成边转发,等结束时才发现这是工具调用,那段 JSON 早就进客户端了,收不回来,
+  // 用户看到的就是一坨乱码。所以:
+  //   probe 阶段先攒着,确认是正常散文才转为 pass 直通;
+  //   一旦开头是 { [ ` 就进入 hold,全程憋住,结束后按最终解析结果一次性输出。
+  let streamMode = stream ? 'probe' : 'off';
+  let probeBuf = '';
+
+  const sendDelta = (delta) => {
+    if (!delta) return;
+    const d = firstDelta ? { role: 'assistant', content: delta } : { content: delta };
+    firstDelta = false;
+    streamedAny = true;
+    streamedText += delta;
+    send({ ...base, choices: [{ index: 0, delta: d, finish_reason: null }] });
+  };
+
+  const onDelta = stream
+    ? (delta) => {
+        if (!delta) return;
+        if (streamMode === 'pass') return sendDelta(delta);
+        if (streamMode === 'hold') return;
+        probeBuf += delta;
+        const t = probeBuf.replace(/^\s+/, '');
+        if (!t) return;
+        if (t[0] === '{' || t[0] === '[' || t[0] === '`') { streamMode = 'hold'; return; }
+        streamMode = 'pass';
+        const out = probeBuf;
+        probeBuf = '';
+        sendDelta(out);
+      }
+    : null;
+
+  let result;
+  try {
+    result = await engine.ask(prompt, sessionId, ENGINE_TIMEOUT, onDelta, imageFiles);
+  } catch (e) {
+    quota.record(sessionId, null, false, model);
+    if (heartbeat) clearInterval(heartbeat);
+    try {
+      fs.appendFileSync(path.join(__dirname, 'data', 'requests.log'),
+        JSON.stringify({ time: new Date().toISOString(), error: e.message, code: e.code || '', promptLen: prompt.length, elapsedMs: Date.now() - t0 }) + '\n');
+    } catch (_) {}
+    if (stream) {
+      // 这些情况直接降级成一条正常的助手文本。
+      // 抛错会让部分 harness(如 WorkBuddy)保持"正在响应"状态不结束,用户只看到转圈。
+      const soft = e.code === 'TIMEOUT' || e.code === 'NEED_LOGIN' || e.code === 'UPLOAD_STUCK';
+      if (soft) {
+        const fallback = e.code === 'TIMEOUT'
+          ? '（Gemini 网页端本次响应超时。网页端单轮通常需要 10-40 秒，'
+            + '当前提示词约 ' + prompt.length + ' 字符。可以稍后重试，或把问题拆小一些。）'
+          : '（' + e.message + '）';
+        try {
+          res.write(`data: ${JSON.stringify({
+            id: chatId(),
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: model || 'gemini-web',
+            choices: [{ index: 0, delta: { role: 'assistant', content: fallback }, finish_reason: null }],
+          })}\n\n`);
+          res.write(`data: ${JSON.stringify({
+            id: chatId(),
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: model || 'gemini-web',
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          })}\n\n`);
+          res.end('data: [DONE]\n\n');
+        } catch (_) {}
+        return;
+      }
+      try {
+        res.write(`data: ${JSON.stringify({ error: { message: e.message, type: e.code === 'NEED_LOGIN' ? 'need_login' : 'upstream_error' } })}\n\n`);
+        res.end('data: [DONE]\n\n');
+      } catch (_) {}
+      return;
+    }
+    // 非流式:登录/上传类问题返回 400,让调用方一眼看出是配置问题而不是服务故障
+    const code = (e.code === 'NEED_LOGIN' || e.code === 'UPLOAD_STUCK') ? 400 : 502;
+    return json(res, code, { error: { message: e.message, type: e.code === 'NEED_LOGIN' ? 'need_login' : 'upstream_error' } });
+  }
+  if (heartbeat) clearInterval(heartbeat);
+  try {
+    fs.appendFileSync(path.join(__dirname, 'data', 'requests.log'),
+      JSON.stringify({ time: new Date().toISOString(), ok: true, promptLen: prompt.length, replyLen: (result.text || '').length, elapsedMs: Date.now() - t0, timing: result.timing || null }) + '\n');
+  } catch (_) {}
+
+  quota.record(sessionId, result.usage, true, model);
+
+  // 生成的图片落盘,再把本地路径追加到回答末尾(harness 可直接读取)
+  let savedImages = [];
+  if (IMG_CFG.enabled && Array.isArray(result.imageUrls) && result.imageUrls.length) {
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const outDir = path.join(__dirname, IMG_CFG.outputDir, stamp);
+      savedImages = await saveGeneratedImages(result.imageUrls, outDir, IMG_CFG.maxImages, IMG_CFG.maxBytes || 20971520);
+    } catch (_) { savedImages = []; }
+  }
+  const finalText = savedImages.length
+    ? (result.text ? result.text + '\n\n' : '') + '[已生成图片]\n' + savedImages.map((p) => '- ' + p).join('\n')
+    : (result.text || '');
+
+  const parsed = parseResponse(finalText, tools);
+
+  // 解析结果留痕:以后再出现"乱码",看这两行就能判断是模型编了函数名,还是解析器没认出来
+  try {
+    fs.appendFileSync(path.join(__dirname, 'data', 'requests.log'), JSON.stringify({
+      time: new Date().toISOString(),
+      phase: 'parsed',
+      type: parsed.type,
+      streamMode,
+      calls: (parsed.tool_calls || []).map((c) => c.function.name),
+      ...(parsed.bridged ? { bridged: parsed.bridged } : {}),
+      textLen: (parsed.text || '').length,
+    }) + '\n');
+  } catch (_) {}
+
+  if (stream) {
+    const includeUsage = !!(body.stream_options && body.stream_options.include_usage);
+
+    if (parsed.type === 'tool_calls') {
+      const calls = parsed.tool_calls.map((tc, i) => ({ ...tc, index: i }));
+      send({
+        ...base,
+        choices: [{ index: 0, delta: { role: 'assistant', tool_calls: calls }, finish_reason: null }],
+      });
+      send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });
+    } else {
+      const text = parsed.text || '';
+      // 已增量推送过就不重复发送;只有没推过(或最终文本更长)时才补齐
+      if (streamedAny && text.length <= streamedText.length) {
+        send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+      } else if (streamedAny && text.startsWith(streamedText)) {
+        const rest = text.slice(streamedText.length);
+        if (rest) send({ ...base, choices: [{ index: 0, delta: { content: rest }, finish_reason: null }] });
+        send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+      } else {
+        const chunkSize = 24;
+        for (let i = 0; i < text.length; i += chunkSize) {
+          send({
+            ...base,
+            choices: [{ index: 0, delta: { role: i === 0 ? 'assistant' : undefined, content: text.slice(i, i + chunkSize) }, finish_reason: null }],
+          });
+        }
+        send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+      }
+    }
+    if (includeUsage) send({ ...base, choices: [], usage: result.usage });
+    res.end('data: [DONE]\n\n');
+    return;
+  }
+
+  // 非流式
+  const message = parsed.type === 'tool_calls'
+    ? { role: 'assistant', content: null, tool_calls: parsed.tool_calls }
+    : { role: 'assistant', content: parsed.text, ...(savedImages.length ? { images: savedImages } : {}) };
+
+  json(res, 200, {
+    ...base,
+    choices: [{
+      index: 0,
+      message,
+      finish_reason: parsed.type === 'tool_calls' ? 'tool_calls' : 'stop',
+    }],
+    ...(savedImages.length ? { gemini_images: savedImages } : {}),
+    usage: result.usage,
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+
+  // 全量访问日志
+  try {
+    require('fs').appendFileSync(require('path').join(__dirname, 'data', 'access.log'),
+      `${new Date().toISOString()} ${req.method} ${url.pathname} ua=${(req.headers['user-agent']||'').slice(0,60)}\n`);
+  } catch (_) {}
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    });
+    return res.end();
+  }
+
+  // 健康检查
+  if (req.method === 'GET' && url.pathname === '/health') {
+    return json(res, 200, { status: 'ok', engine: await engine.status() });
+  }
+
+  // 探测端点:WorkBuddy 会把模型 origin 当本地 host 探测(自定义 RPC 信封)
+  if (url.pathname === '/api/host.describe') {
+    let raw = '';
+    try {
+      req.on('data', (c) => { raw += c; });
+      await new Promise((r) => req.on('end', r));
+      require('fs').appendFileSync(
+        require('path').join(__dirname, 'data', 'host-describe.log'),
+        JSON.stringify({ time: new Date().toISOString(), headers: req.headers, body: raw.slice(0, 4000) }) + '\n'
+      );
+    } catch (_) {}
+
+    // 按 RPC 信封格式响应
+    let rpcId = '';
+    let method = 'host.describe';
+    try {
+      const parsed = JSON.parse(raw);
+      rpcId = parsed.rpcId || '';
+      method = parsed.method || method;
+    } catch (_) {}
+
+    return json(res, 200, {
+      type: 'client-response',
+      rpcId,
+      method,
+      payload: {
+        ok: true,
+        host: {
+          name: 'gemini-web',
+          version: '1.0.0',
+          capabilities: { chat: true, streaming: true, toolCall: true, images: false },
+          models: [{ id: 'gemini-web', name: 'Gemini (Web 代理)' }],
+        },
+      },
+    });
+  }
+
+  // 其它 /api/host.* RPC 统一按信封格式兜底
+  if (url.pathname.startsWith('/api/host.')) {
+    let raw = '';
+    try {
+      req.on('data', (c) => { raw += c; });
+      await new Promise((r) => req.on('end', r));
+    } catch (_) {}
+    let rpcId = '';
+    let method = '';
+    try { const p = JSON.parse(raw); rpcId = p.rpcId || ''; method = p.method || ''; } catch (_) {}
+    return json(res, 200, { type: 'client-response', rpcId, method, payload: { ok: true } });
+  }
+
+  // 额度查询
+  if (req.method === 'GET' && (url.pathname === '/quota' || url.pathname === '/v1/quota')) {
+    return json(res, 200, quota.status());
+  }
+
+  // 额度历史
+  if (req.method === 'GET' && url.pathname === '/quota/history') {
+    return json(res, 200, { days: quota.history() });
+  }
+
+  // 模型列表(OpenAI 兼容)
+  if (req.method === 'GET' && url.pathname === '/v1/models') {
+    return json(res, 200, {
+      object: 'list',
+      data: [
+        { id: 'gemini-web', object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'google-web' },
+        { id: 'gemini-web-pro', object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'google-web' },
+      ],
+    });
+  }
+
+  // Chat completions
+  if (req.method === 'POST' && (url.pathname === '/v1/chat/completions' || url.pathname === '/chat/completions')) {
+    try {
+      const body = await readBody(req);
+      return await handleChat(body, res);
+    } catch (e) {
+      return json(res, 400, { error: { message: e.message, type: 'invalid_request' } });
+    }
+  }
+
+  // 简单的额度展示页
+  if (req.method === 'GET' && url.pathname === '/') {
+    const q = quota.status();
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Gemini Web API</title>
+<style>body{font-family:system-ui;max-width:640px;margin:60px auto;padding:0 20px;color:#222}
+h1{font-size:22px}.card{border:1px solid #e0e0e0;border-radius:12px;padding:20px;margin:16px 0}
+.bar{height:8px;background:#eee;border-radius:4px;overflow:hidden;margin:12px 0}.bar>i{display:block;height:100%;background:#4285f4}
+code{background:#f5f5f5;padding:2px 6px;border-radius:4px;font-size:13px}</style></head><body>
+<h1>Gemini Web API</h1><p>OpenAI 兼容代理 · 通过网页端 Gemini 驱动</p>
+<div class="card"><h2 style="font-size:16px;margin-top:0">今日额度 (${q.date})</h2>
+<p>已用 <b>${q.used}</b> / ${q.limit} 次 · 剩余 <b>${q.remaining}</b> 次</p>
+<div class="bar"><i style="width:${q.percent_used}%"></i></div>
+<p style="color:#888;font-size:12px">${q.note}</p></div>
+<div class="card"><h2 style="font-size:16px;margin-top:0">接入方式</h2>
+<p>将 harness 的 base_url 设为 <code>http://127.0.0.1:${PORT}/v1</code></p>
+<p>api key 任意填写(如 <code>sk-gemini-web</code>)</p>
+<p>模型名填 <code>gemini-web</code></p></div>
+<p><a href="/health">/health</a> · <a href="/quota">/quota</a> · <a href="/quota/history">历史</a></p>
+</body></html>`);
+  }
+
+  json(res, 404, { error: { message: 'Not found', type: 'not_found' } });
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Gemini Web API 已启动: http://127.0.0.1:${PORT}`);
+  console.log(`健康检查: http://127.0.0.1:${PORT}/health`);
+  console.log(`额度查询: http://127.0.0.1:${PORT}/quota`);
+  engine.status().then((s) => console.log('Chrome 状态:', JSON.stringify(s)));
+});

@@ -1,0 +1,12 @@
+{
+  "name": "gemini-web-api",
+  "version": "1.0.0",
+  "description": "OpenAI-compatible API proxy driving web Gemini via local Chrome CDP",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "playwright-core": "^1.0.0"
+  }
+}
