@@ -150,10 +150,34 @@ async function restartApi() {
   return ensureApi();
 }
 
+// ---- 兄弟复活:顺带监护 chatgpt-web(8318) ----
+// 本看门狗由启动目录 VBS 拉起,不在 WorkBuddy 进程树内,
+// 由它派生的子进程同样免疫 WorkBuddy 重启。chatgpt 看门狗挂了就代为拉起。
+const SIBLING_VBS = 'C:\\Users\\86180\\WorkBuddy\\2026-12-13-20-29-51\\chatgpt-web\\watchdog-hidden.vbs';
+let lastSiblingRevive = 0;
+async function ensureSibling() {
+  try {
+    const r = await fetch('http://127.0.0.1:8318/health', { signal: AbortSignal.timeout(4000) });
+    if (r.ok) return true;
+  } catch (_) {}
+  if (Date.now() - lastSiblingRevive < 60000) return false; // 冷却 60s,避免狂拉
+  lastSiblingRevive = Date.now();
+  try {
+    const { spawn } = require('child_process');
+    const p = spawn('wscript.exe', [SIBLING_VBS], { detached: true, stdio: 'ignore' });
+    p.unref();
+    log('chatgpt-web API(8318)无响应 -> 已代为拉起其看门狗');
+  } catch (e) {
+    log('代拉 chatgpt 看门狗失败: ' + e.message);
+  }
+  return false;
+}
+
 async function tick() {
   const chromeOk = await ensureChrome();
   const guestOk = await ensureGuestChrome();
   const apiOk = await ensureApi();
+  await ensureSibling();
   if (!chromeOk || !apiOk) log(`巡检结果: Chrome=${chromeOk} 游客=${guestOk} API=${apiOk}`);
   return chromeOk && guestOk && apiOk;
 }
