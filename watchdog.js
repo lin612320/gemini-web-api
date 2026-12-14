@@ -1,26 +1,37 @@
 // 看门狗:定时检查 Chrome 调试端口与 API 服务,任一不可用就自动拉起
 // 用法:
-//   node watchdog.js          常驻守护(每 45 秒巡检)
-//   node watchdog.js --once   只巡检一次(适合手动/外部调度)
-const { spawn } = require('child_process');
+//   node watchdog.js            常驻守护(每 45 秒巡检)
+//   node watchdog.js --once     只巡检一次(适合手动/外部调度)
+//   node watchdog.js --restart  重启 API 服务(改完代码后让新代码生效)
+const { spawn, execSync } = require('child_process');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const selfSetup = require('./lib/selfsetup');
 
 const DIR = __dirname;
 const DATA = path.join(DIR, 'data');
 const LOG = path.join(DIR, 'data', 'watchdog.log');
-const CHROME = 'C:\\Users\\86180\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe';
-const PROFILE = 'C:\\gemini-chrome-profile';
-const GUEST_PROFILE = 'C:\\gemini-guest-profile';
 const NODE = process.execPath;
-const API_PORT = 8317;
-const CDP_PORT = 9222;
-const GUEST_CDP_PORT = 9223;
+const API_PORT = Number(process.env.PORT || 8317);
 const INTERVAL = 45000;
 // 游客通道默认不自动拉起 —— 有些时候你就是想把它关掉。
 // 一旦它曾经被手动启动过一次(看到端口在线),这里落个标记,之后掉了才由看门狗接管续命。
 const GUEST_MARK = path.join(DATA, '.guest-supervised');
+
+// 浏览器路径与 profile 不再硬编码:换台机器、换个浏览器(Egde/Chromium)就废。
+// 统一从 config.json + selfsetup.findChrome() 取。
+let CFG = {};
+try { CFG = JSON.parse(fs.readFileSync(path.join(DIR, 'config.json'), 'utf8')); } catch (_) {}
+const LANES = CFG.lanes || {};
+const CDP_URL = (LANES['gemini-web'] || {}).cdp || process.env.GEMINI_CDP || 'http://127.0.0.1:9222';
+const GUEST_CDP_URL = (LANES['gemini-guest'] || {}).cdp || process.env.GEMINI_GUEST_CDP || 'http://127.0.0.1:9223';
+const PROFILE = (LANES['gemini-web'] || {}).profile || path.join(DATA, 'chrome-profile-9222');
+const GUEST_PROFILE = (LANES['gemini-guest'] || {}).profile || path.join(DATA, 'chrome-profile-9223');
+
+const portOf = (cdp) => Number((String(cdp).match(/:(\d+)/) || [])[1]) || 9222;
+const CDP_PORT = portOf(CDP_URL);
+const GUEST_CDP_PORT = portOf(GUEST_CDP_URL);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -38,7 +49,7 @@ function probe(port, urlPath, timeout = 3000) {
     const req = http.get({ host: '127.0.0.1', port, path: urlPath, timeout }, (res) => {
       let d = '';
       res.on('data', (c) => { d += c; });
-      res.on('end', () => resolve({ ok: true, body: d }));
+      res.on('end', () => resolve({ ok: true, body: d, status: res.statusCode }));
     });
     req.on('timeout', () => { req.destroy(); resolve({ ok: false }); });
     req.on('error', () => resolve({ ok: false }));
@@ -47,25 +58,16 @@ function probe(port, urlPath, timeout = 3000) {
 
 async function ensureChrome(port = CDP_PORT, profile = PROFILE, label = 'Chrome') {
   if ((await probe(port, '/json/version')).ok) return true;
-  log(`${label} 调试端口 ${port} 未响应 -> 启动`);
-  try {
-    const child = spawn(CHROME, [
-      `--remote-debugging-port=${port}`,
-      `--user-data-dir=${profile}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      'https://gemini.google.com/app',
-    ], { detached: true, stdio: 'ignore' });
-    child.unref();
-  } catch (e) {
-    log(`启动 ${label} 失败: ` + e.message);
-    return false;
-  }
-  for (let i = 0; i < 25; i++) {
-    await sleep(1000);
-    if ((await probe(port, '/json/version')).ok) { log(`${label} 已就绪`); return true; }
-  }
-  log(`${label} 启动后仍无响应`);
+  log(`${label} 调试端口 ${port} 未响应 -> 交给 selfsetup 拉起`);
+  const r = await selfSetup.ensureChrome({
+    cdp: `http://127.0.0.1:${port}`,
+    port,
+    profile,
+    label,
+    startUrl: 'https://gemini.google.com/app',
+  });
+  if (r.ok) { log(`${label} 已就绪`); return true; }
+  log(`${label} 仍不可用: ${r.error || '未知原因'}`);
   return false;
 }
 
@@ -81,6 +83,25 @@ async function ensureGuestChrome() {
   }
   if (!fs.existsSync(GUEST_MARK)) return true; // 未启用,不算失败
   return ensureChrome(GUEST_CDP_PORT, GUEST_PROFILE, '游客 Chrome');
+}
+
+// 按端口找监听进程(exe 自己起的 node)。Windows 用 netstat,POSIX 用 lsof。
+function pidOnPort(port) {
+  try {
+    if (process.platform === 'win32') {
+      const out = execSync(`netstat -ano | findstr :${port}`, { encoding: 'utf8', timeout: 5000 });
+      for (const line of out.split(/\r?\n/)) {
+        if (!/LISTENING/i.test(line)) continue;
+        const pid = Number(line.trim().split(/\s+/).pop());
+        if (pid) return pid;
+      }
+    } else {
+      const out = execSync(`lsof -ti tcp:${port} -sTCP:LISTEN`, { encoding: 'utf8', timeout: 5000 });
+      const pid = Number(out.trim().split(/\s+/)[0]);
+      if (pid) return pid;
+    }
+  } catch (_) {}
+  return null;
 }
 
 let apiStarting = false;
@@ -107,9 +128,26 @@ async function ensureApi() {
     await sleep(1000);
     if ((await probe(API_PORT, '/health')).ok) { log('API 已就绪'); apiStarting = false; return true; }
   }
-  log('API 启动后仍无响应，请查看 data/server.out.log');
+  log('API 启动后仍无响应,请查看 data/server.out.log');
   apiStarting = false;
   return false;
+}
+
+// 重启:先停旧的,再启新的。
+// 存在的意义是"改完代码怎么生效"——不重启,node 永远跑着内存里的旧模块。
+async function restartApi() {
+  const pid = pidOnPort(API_PORT);
+  if (pid && pid !== process.pid) {
+    log(`结束旧 API 进程 PID=${pid}`);
+    try { process.kill(pid); } catch (_) {}
+    for (let i = 0; i < 30; i++) {
+      await sleep(300);
+      if (!(await probe(API_PORT, '/health', 1000)).ok) break;
+    }
+  } else {
+    log('没有找到监听中的 API 进程,直接启动');
+  }
+  return ensureApi();
 }
 
 async function tick() {
@@ -121,11 +159,15 @@ async function tick() {
 }
 
 (async () => {
+  if (process.argv.includes('--restart')) {
+    const ok = await restartApi();
+    process.exit(ok ? 0 : 1);
+  }
   if (process.argv.includes('--once')) {
     const ok = await tick();
     process.exit(ok ? 0 : 1);
   }
-  log('看门狗启动，巡检间隔 ' + INTERVAL / 1000 + ' 秒');
+  log('看门狗启动,巡检间隔 ' + INTERVAL / 1000 + ' 秒');
   await tick();
   setInterval(tick, INTERVAL);
 })();

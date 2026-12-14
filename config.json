@@ -2,11 +2,12 @@
   "dailyLimit": 200,
   "comment": "dailyLimit: 每日请求上限(本地计数,网页端不公开真实额度)。promptBudget: 提示词压缩预算。网页端输入越长越慢:约1万字符≈20-35秒,2.6万字符≈70秒以上且常被harness判超时,5万字符以上基本卡死。engineTimeoutMs 应小于 harness 自身超时。",
   "promptBudget": {
-    "systemMax": 4000,
-    "msgMax": 1500,
-    "toolMsgMax": 1200,
+    "systemMax": 4500,
+    "msgMax": 2000,
+    "toolMsgMax": 2000,
     "toolsMax": 4000,
-    "totalMax": 11000
+    "digestMax": 1100,
+    "totalMax": 16000
   },
   "engineTimeoutMs": 90000,
   "guest": {
@@ -20,5 +21,16 @@
     "outputDir": "data/output",
     "maxImages": 4,
     "maxBytes": 10485760
+  },
+  "selfsetup": {
+    "auto": true,
+    "allowAnyPackage": false,
+    "allowedPackages": ["playwright-core", "playwright"],
+    "comment": "auto=true 时服务启动会自检 Node/playwright-core/Chrome/CDP 端口并自动补齐。allowedPackages 是允许自动 npm install 的白名单:接口可被模型间接驱动,不设白名单等于开放远程装包。要装别的东西就往这里加名字,或把 allowAnyPackage 设 true(不建议)。"
+  },
+  "lanes": {
+    "gemini-web": { "cdp": "http://127.0.0.1:9222", "profile": "C:\\gemini-chrome-profile" },
+    "gemini-guest": { "cdp": "http://127.0.0.1:9223", "profile": "C:\\gemini-guest-profile" },
+    "comment": "profile 必须是浏览器真实的用户数据目录。自举拉起浏览器时若换目录,等于开了一份没登录的新浏览器,端口通了但账号没登。"
   }
 }

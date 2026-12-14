@@ -144,7 +144,9 @@ Claude Code / Cursor / Cline / Continue 等只要支持 "OpenAI Compatible" 或�
 | GET | `/v1/models` | 模型列表 |
 | GET | `/quota` | 今日额度状态 |
 | GET | `/quota/history` | 历史用量日期 |
-| GET | `/health` | 健康检查(含 Chrome 连接状态) |
+| GET | `/health` | 健康检查(含 Chrome 连接状态、环境自检结果) |
+| GET | `/v1/capabilities` | 能力清单(依赖/浏览器/通道/可安装包白名单) |
+| POST | `/v1/selfsetup` | 环境自举:按需装包、拉起浏览器、全量自检 |
 | GET | `/` | 额度可视化面板 |
 
 ## 额度说明
@@ -207,12 +209,17 @@ harness 执行工具后,把结果作为 `{"role":"tool","tool_call_id":"...","co
 ```
 gemini-api/
 ├── server.js          # HTTP 服务与端点
-├── config.json        # 额度上限配置
+├── config.json        # 额度、提示词预算、通道、自举配置
 ├── lib/
 │   ├── engine.js      # CDP 引擎(已实测选择器)
 │   ├── prompt.js      # messages 转换 + 工具调用解析
+│   ├── selfsetup.js   # 环境自举:查依赖/找浏览器/拉端口/白名单装包
 │   └── quota.js       # 额度统计与持久化
-├── docs/screenshots/   # README 用的接入实拍图
+├── setup.bat / setup.sh   # 一键装依赖 + 自检
+├── start-all.bat      # 自检 + 启动服务
+├── restart.bat        # 改完代码后重启,让新代码生效
+├── watchdog.js        # 巡检;--once 单次,--restart 重启服务
+├── docs/screenshots/  # README 用的接入实拍图
 ├── data/              # 每日用量记录(运行时生成)
 └── README.md
 ```
@@ -335,3 +342,47 @@ node watchdog.js --once   # 只巡检一次
 关闭命令行窗口不影响服务运行。
 
 > 注意：API 服务和调试版 Chrome 必须同时在运行。电脑重启后需要重新执行一次。
+
+## 十、环境自举(自己装工具)
+
+换一台机器,最容易死在三件事上:`playwright-core` 没装、系统里没有 Chrome、调试端口没开。
+以前这三件事都会以同一句"连不上 9222"呈现,看不出到底缺哪一样。现在把它们收进 `lib/selfsetup.js`,
+并且**允许自动补齐**:
+
+| 缺什么 | 自动动作 |
+|--------|----------|
+| `playwright-core` | `npm install playwright-core`(受白名单约束) |
+| 找不到 Chrome | 按 `CHROME_PATH` → 常见安装目录 → PATH 的顺序找,Edge / Chromium 也能顶 |
+| 调试端口没开 | 用**该通道自己的 profile** 拉起浏览器,等端口就绪(最多 25 秒) |
+| 账号没登录 | 不自动处理(密码不可能自动化),在报告里明确提示需要人工登录一次 |
+
+**自动发生的时机**(不需要你手动做):
+
+1. `server.js` 启动后,先跑一遍 `ensureAll`,再探活通道 —— 顺序反了会同时拉起两个浏览器实例。
+2. `engine.connect()` 连不上 CDP 时,先自举拉起浏览器、再重连一次;仍失败才抛出可读错误。
+   这一步是关键:自举如果不挂在"连接失败"这个真实入口上,就只是一段好看的检查代码。
+
+**主动触发**:
+
+```bash
+npm run doctor        # 只体检,不动手
+npm run setup         # 体检 + 自动补齐
+node watchdog.js --restart   # 让改过的代码生效
+
+# 或者走 HTTP
+curl -X POST http://127.0.0.1:8317/v1/selfsetup \
+  -H "Content-Type: application/json" \
+  -d '{"install":["playwright-core"],"startChrome":true,"ensureAll":true}'
+```
+
+**安全边界**:`install` 只接受白名单内的包名(`config.json` 的 `selfsetup.allowedPackages`,默认 `playwright-core` / `playwright`),
+包名还要过正则校验。因为这个端点可以被模型通过提示词间接驱动,不设白名单等于开放远程装包;
+要装别的就往白名单里加名字,不要图省事开 `allowAnyPackage`。
+
+**profile 必须复用**。自举拉起浏览器时用的是 `config.json` 里每个通道的 `profile`。
+换一个目录 = 开了一份全新未登录的浏览器,端口通了但账号没登录,属于"看起来修好了其实更坏"的失败。
+
+**提示词层也开了口子**。当宿主挂载了命令执行类工具(Bash / PowerShell / execute_command 等)时,
+`lib/prompt.js` 会加一条规则:缺命令或依赖就自己装,装完继续原任务,不要把"需要安装某某"当结论抛回给用户。
+只有安装本身失败(无网络、要管理员权限、要账号密码)才说明具体原因。
+这条规则解决的是实测中最常见的退化:模型一遇到 `command not found` 就停下来问人,把一个可自动完成的活拖成一轮问答。

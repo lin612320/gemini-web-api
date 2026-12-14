@@ -4,9 +4,12 @@
   "description": "OpenAI-compatible API proxy driving web Gemini via local Chrome CDP",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "setup": "node lib/selfsetup.js",
+    "doctor": "node lib/selfsetup.js --check-only",
+    "watchdog": "node watchdog.js"
   },
   "dependencies": {
-    "playwright-core": "^1.0.0"
+    "playwright-core": "^1.66.0"
   }
 }

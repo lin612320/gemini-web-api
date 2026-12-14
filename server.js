@@ -7,6 +7,7 @@ const { GeminiEngine } = require('./lib/engine');
 const { messagesToPrompt, parseResponse } = require('./lib/prompt');
 const { Quota } = require('./lib/quota');
 const { collectImageParts, materializeImages, saveGeneratedImages, ensureDir } = require('./lib/images');
+const selfSetup = require('./lib/selfsetup');
 
 const PORT = process.env.PORT || 8317;
 
@@ -30,12 +31,32 @@ const IMG_CFG = {
 // 两条通道各自持有浏览器实例与串行队列,通过 /v1/models 暴露成不同 model id,
 // 由调用方自己选 —— 想降低主号被风控的概率,就切到游客档。
 const GUEST_CFG = { enabled: true, cdp: 'http://127.0.0.1:9223', ...(CONFIG.guest || {}) };
+// 自举配置:启动时自检并补齐 Node/playwright-core/Chrome/CDP
+const SELF_CFG = {
+  auto: true,
+  allowAnyPackage: false,
+  allowedPackages: ['playwright-core', 'playwright'],
+  ...(CONFIG.selfsetup || {}),
+};
+const LANE_CFG = CONFIG.lanes || {};
+const AUTO_START_BROWSER = SELF_CFG.auto !== false;
+let selfSetupState = null;
 
 const engines = {
-  'gemini-web': new GeminiEngine({ label: '已登录主通道' }),
+  'gemini-web': new GeminiEngine({
+    cdpUrl: (LANE_CFG['gemini-web'] || {}).cdp || process.env.GEMINI_CDP || 'http://127.0.0.1:9222',
+    profile: (LANE_CFG['gemini-web'] || {}).profile,
+    label: '已登录主通道',
+    autoStartBrowser: AUTO_START_BROWSER,
+  }),
 };
 if (GUEST_CFG.enabled) {
-  engines['gemini-guest'] = new GeminiEngine({ cdpUrl: GUEST_CFG.cdp, label: '匿名游客通道' });
+  engines['gemini-guest'] = new GeminiEngine({
+    cdpUrl: (LANE_CFG['gemini-guest'] || {}).cdp || GUEST_CFG.cdp,
+    profile: (LANE_CFG['gemini-guest'] || {}).profile,
+    label: '匿名游客通道',
+    autoStartBrowser: AUTO_START_BROWSER,
+  });
 }
 // gemini-web-pro 是老别名,历史上就和 gemini-web 同源,保持向后兼容
 const MODEL_ALIASES = { 'gemini-web-pro': 'gemini-web' };
@@ -368,7 +389,73 @@ const server = http.createServer(async (req, res) => {
       engine: lanes['gemini-web'],   // 兼容旧字段
       lanes,
       models: Object.keys(engines),
+      selfsetup: selfSetup.inspect({
+        cwd: __dirname,
+        allowedPackages: SELF_CFG.allowedPackages,
+        allowAnyPackage: SELF_CFG.allowAnyPackage,
+      }),
+      lastSelfSetup: selfSetupState,
     });
+  }
+
+  // 能力清单:一眼看清这个代理自己能把什么补齐
+  if (req.method === 'GET' && (url.pathname === '/v1/capabilities' || url.pathname === '/capabilities')) {
+    return json(res, 200, {
+      object: 'capabilities',
+      host: 'gemini-web',
+      lanes: Object.keys(engines).map((id) => ({ id, cdp: engines[id].cdpUrl, label: engines[id].label })),
+      selfsetup: selfSetup.inspect({
+        cwd: __dirname,
+        allowedPackages: SELF_CFG.allowedPackages,
+        allowAnyPackage: SELF_CFG.allowAnyPackage,
+      }),
+      lastRun: selfSetupState,
+    });
+  }
+
+  // 自举端点:让"自己装工具"真正可被触发,而不是只写在文档里。
+  // 请求体: {"install":["playwright-core"], "startChrome":true, "ensureAll":true, "cdp":"http://127.0.0.1:9222"}
+  if (req.method === 'POST' && (url.pathname === '/v1/selfsetup' || url.pathname === '/selfsetup')) {
+    let body = {};
+    try { body = await readBody(req); } catch (_) {}
+    const out = { time: new Date().toISOString(), actions: [] };
+    try {
+      if (Array.isArray(body.install) && body.install.length) {
+        const r = await selfSetup.installPackages(body.install, {
+          cwd: __dirname,
+          allowed: SELF_CFG.allowedPackages,
+          allowAny: SELF_CFG.allowAnyPackage,
+        });
+        out.install = r;
+        out.actions.push({ action: r.command || 'npm install', ok: r.ok });
+        if (r.ok) out.note = '新装或升级的包,当前 Node 进程不一定能热加载,必要时重启服务。';
+      }
+      if (body.startChrome) {
+        const target = body.cdp || engines['gemini-web'].cdpUrl;
+        const r = await selfSetup.ensureChrome({
+          cdp: target,
+          cwd: __dirname,
+          profile: body.profile || (LANE_CFG['gemini-web'] || {}).profile,
+          startUrl: body.url || undefined,
+        });
+        out.chrome = r;
+        out.actions.push({ action: `start chrome ${target}`, ok: r.ok });
+      }
+      if (body.ensureAll) {
+        out.report = await selfSetup.ensureAll({
+          cwd: __dirname,
+          auto: body.auto !== false,
+          allowedPackages: SELF_CFG.allowedPackages,
+          allowAnyPackage: SELF_CFG.allowAnyPackage,
+          lanes: Object.entries(engines).map(([id, e]) => ({ id, cdp: e.cdpUrl, profile: e.profile, label: e.label })),
+        });
+        selfSetupState = out.report;
+      }
+      out.ok = out.actions.every((a) => a.ok);
+      return json(res, out.ok ? 200 : 207, out);
+    } catch (e) {
+      return json(res, 500, { ok: false, error: e.message, actions: out.actions });
+    }
   }
 
   // 探测端点:WorkBuddy 会把模型 origin 当本地 host 探测(自定义 RPC 信封)
@@ -481,11 +568,29 @@ code{background:#f5f5f5;padding:2px 6px;border-radius:4px;font-size:13px}</style
   json(res, 404, { error: { message: 'Not found', type: 'not_found' } });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, '0.0.0.0', async () => {
   console.log(`Gemini Web API 已启动: http://127.0.0.1:${PORT}`);
   console.log(`健康检查: http://127.0.0.1:${PORT}/health`);
   console.log(`额度查询: http://127.0.0.1:${PORT}/quota`);
   console.log(`通道: ${Object.keys(engines).join(', ')}`);
+
+  // 先自举,再探活。顺序反了会同时拉起两个浏览器实例(engine.connect 自己也会补)。
+  if (AUTO_START_BROWSER) {
+    try {
+      selfSetupState = await selfSetup.ensureAll({
+        cwd: __dirname,
+        auto: true,
+        allowedPackages: SELF_CFG.allowedPackages,
+        allowAnyPackage: SELF_CFG.allowAnyPackage,
+        lanes: Object.entries(engines).map(([id, e]) => ({ id, cdp: e.cdpUrl, profile: e.profile, label: e.label })),
+      });
+      console.log('[selfsetup] ok=' + selfSetupState.ok + ' ' + JSON.stringify(selfSetupState.checks));
+      for (const a of selfSetupState.actions || []) console.log('  [selfsetup] ' + a.action + ' -> ' + (a.ok ? 'ok' : 'fail ' + (a.detail || '')));
+    } catch (e) {
+      console.log('[selfsetup] 自检异常: ' + e.message);
+    }
+  }
+
   for (const [id, eng] of Object.entries(engines)) {
     eng.status().then((s) => console.log(`  [${id}] ` + JSON.stringify(s)));
   }
