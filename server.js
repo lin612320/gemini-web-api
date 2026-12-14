@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { GeminiEngine } = require('./lib/engine');
 const { messagesToPrompt, parseResponse } = require('./lib/prompt');
+const { shouldNudge, buildNudgePrompt, isDeliveredReply } = require('./lib/nudge');
 const { Quota } = require('./lib/quota');
 const { collectImageParts, materializeImages, saveGeneratedImages, ensureDir } = require('./lib/images');
 const selfSetup = require('./lib/selfsetup');
@@ -16,6 +17,11 @@ let CONFIG = {};
 try { CONFIG = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')); } catch (_) {}
 const PROMPT_BUDGET = CONFIG.promptBudget || {};
 const ENGINE_TIMEOUT = CONFIG.engineTimeoutMs || 90000;
+
+// 续跑纠偏:识别到"伪收尾"时自动重问的预算。
+// 每轮网页端约 40 秒,所以次数和时间都必须卡死,否则 harness 先超时。
+const NUDGE_MAX = (CONFIG.nudge && CONFIG.nudge.maxRounds) || 1;
+const NUDGE_BUDGET_MS = (CONFIG.nudge && CONFIG.nudge.budgetMs) || 150000;
 const JSON_PROMPT_LIMIT = PROMPT_BUDGET.totalMax || 11000;
 const IMG_CFG = {
   enabled: true,
@@ -134,6 +140,7 @@ async function handleChat(body, res) {
 
   // 会话 ID:支持客户端传 user 或 conversation_id,否则用默认
   const sessionId = body.user || body.conversation_id || 'default';
+  const hasTools = Array.isArray(tools) && tools.length > 0;
   const prompt = messagesToPrompt(messages, tools, PROMPT_BUDGET);
   const t0 = Date.now();
 
@@ -190,7 +197,9 @@ async function handleChat(body, res) {
   // 用户看到的就是一坨乱码。所以:
   //   probe 阶段先攒着,确认是正常散文才转为 pass 直通;
   //   一旦开头是 { [ ` 就进入 hold,全程憋住,结束后按最终解析结果一次性输出。
-  let streamMode = stream ? 'probe' : 'off';
+  // 带 tools 的请求直接 hold 到底:这类请求可能要续跑重问,
+  // 提前推给客户端的文本收不回来,续跑后就会前后矛盾。
+  let streamMode = stream ? (hasTools ? 'hold' : 'probe') : 'off';
   let probeBuf = '';
 
   const sendDelta = (delta) => {
@@ -223,6 +232,49 @@ async function handleChat(body, res) {
   const engine = engineFor(model);
   try {
     result = await engine.ask(prompt, sessionId, ENGINE_TIMEOUT, onDelta, imageFiles);
+
+    // ---- 续跑纠偏(anti-false-finish) ----
+    // 网页端模型最典型的退化:读几个文件就回"主要信息如下 / 请告诉我下一步",把调研当成交付。
+    // 宿主只看到一段自然语言,就认为这一轮结束了,任务从此断在半路。
+    // 提示词层已经写了禁止伪收尾,但实测它仍会复发,所以协议层必须兜一道。
+    if (hasTools) {
+      let nudges = 0;
+      while (shouldNudge({
+        hasTools, text: result.text, rounds: nudges,
+        maxRounds: NUDGE_MAX, elapsedMs: Date.now() - t0, budgetMs: NUDGE_BUDGET_MS,
+      })) {
+        nudges++;
+        let r2 = null;
+        try {
+          // 第二轮不再重复上传图片:附件已随首轮进过页面,重传既慢又可能卡处理
+          r2 = await engine.ask(buildNudgePrompt(prompt), sessionId, ENGINE_TIMEOUT, onDelta, []);
+        } catch (e2) {
+          try {
+            fs.appendFileSync(path.join(__dirname, 'data', 'requests.log'),
+              JSON.stringify({ time: new Date().toISOString(), phase: 'nudge_error', n: nudges, error: e2.message }) + '\n');
+          } catch (_) {}
+          break;
+        }
+        if (!r2 || !r2.text) break;
+        const delivered = isDeliveredReply(r2.text);
+        try {
+          fs.appendFileSync(path.join(__dirname, 'data', 'requests.log'), JSON.stringify({
+            time: new Date().toISOString(),
+            phase: 'nudge', n: nudges, delivered,
+            prevReplyHead: String(result.text || '').replace(/\s+/g, ' ').slice(0, 80),
+            nextReplyHead: String(r2.text || '').replace(/\s+/g, ' ').slice(0, 80),
+          }) + '\n');
+        } catch (_) {}
+        if (delivered) break;   // 模型翻案:上一轮确实已交付,保留原文
+        result = r2;            // 否则用续跑结果覆盖(它应该带着函数调用)
+      }
+      if (nudges) {
+        try {
+          fs.appendFileSync(path.join(__dirname, 'data', 'requests.log'),
+            JSON.stringify({ time: new Date().toISOString(), phase: 'nudge_done', rounds: nudges, elapsedMs: Date.now() - t0 }) + '\n');
+        } catch (_) {}
+      }
+    }
   } catch (e) {
     quota.record(sessionId, null, false, model);
     if (heartbeat) clearInterval(heartbeat);

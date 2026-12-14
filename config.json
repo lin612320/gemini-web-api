@@ -10,6 +10,11 @@
     "totalMax": 16000
   },
   "engineTimeoutMs": 90000,
+  "nudge": {
+    "maxRounds": 1,
+    "budgetMs": 150000,
+    "comment": "续跑纠偏:模型用'我已查看/请告诉我下一步'这类话收尾、但任务没交付时,自动追加一条续跑指令重问。maxRounds 是重问次数(每轮网页端约40秒,别调大);budgetMs 是总耗时上限,超了就不再重问。"
+  },
   "guest": {
     "enabled": true,
     "cdp": "http://127.0.0.1:9223",
